@@ -2,6 +2,8 @@
 
 > **Superseded by Bookface MCP. This repository will no longer be maintained.** Use YC's hosted Bookface MCP server for Work at a Startup and the rest of Bookface.
 
+> **Recruiting toolkit additions (Dec 2026).** This server is still used by the founder recruiting toolkit and has a few additions for it: read-only mode, `stage_changes`, notes `since=`, verified note and archive writes, and held message drafts. See [docs/recruiting-toolkit.md](docs/recruiting-toolkit.md), which also lists what still needs a Bookface change. Run the tests with `pip install -e '.[dev]' && pytest`.
+
 Bookface MCP supports every recruiting workflow from this standalone server, including job authoring, applicant triage, pipeline management, messaging, notes, and candidate creation with resumes. It also adds semantic candidate sourcing, contact reveal, and tools for fundraising, company launches, scheduling, and more.
 
 Connect by URL and sign in with your YC account. The hosted server requires no local Python package or `waas login`.
