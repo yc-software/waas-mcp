@@ -1,6 +1,7 @@
 import asyncio
 import json
 import os
+import sys
 from typing import Any, Optional
 from dotenv import load_dotenv
 import requests
@@ -17,6 +18,8 @@ from .auth import (
     refresh_access_token,
 )
 from .config import get_client_id, get_token_host, get_api_host, get_host_header
+from . import extras
+from .extras import DraftStore
 
 
 class WaasClient:
@@ -150,6 +153,10 @@ waas = WaasClient()
 if not waas.connect():
     print("Failed to initialize WAAS connection", flush=True)
 
+# Read-only mode: write tools are hidden from the tool list and refused if called anyway.
+READ_ONLY = extras.read_only_enabled(argv=sys.argv[1:])
+BLOCKED_TOOLS = extras.blocked_tools(READ_ONLY, extras.read_only_allowlist() if READ_ONLY else ())
+
 
 # ---------------------------------------------------------------------------
 # Tool definitions
@@ -271,7 +278,9 @@ TOOLS = [
         description=(
             "Update a candidate's pipeline state. This is a WRITE operation. "
             "Valid states: reviewing, shortlisted, screen, interviewing, offer, archived. "
-            "When archiving, provide archive_reason."
+            "When archiving, provide archive_reason. The response is read back: if the API stored a "
+            "different archive_reason/archive_comment than requested (it ignores them when the candidate "
+            "is already archived), the tool returns an archive_details_dropped error instead of success."
         ),
         inputSchema={
             "type": "object",
@@ -322,25 +331,86 @@ TOOLS = [
     # ── Notes ──────────────────────────────────────────────────────────
     types.Tool(
         name="candidate_notes_list",
-        description="List all internal notes on a candidate.",
+        description=(
+            "List internal notes on a candidate, oldest first. Each note has id, author, note, score, created_at. "
+            "Pass since= to return only notes created after a timestamp."
+        ),
         inputSchema={
             "type": "object",
             "properties": {
                 "short_id": {"type": "string", "description": "Candidate short_id."},
+                "since": {"type": "string", "description": "ISO 8601 timestamp or YYYY-MM-DD (UTC). Only notes created after this."},
             },
             "required": ["short_id"],
         },
     ),
     types.Tool(
         name="candidate_note_create",
-        description="Add an internal note to a candidate. This is a WRITE operation.",
+        description=(
+            "Add an internal note to a candidate. This is a WRITE operation. Returns note_id and reads the "
+            "notes back to confirm the note is stored (verified=true)."
+        ),
         inputSchema={
             "type": "object",
             "properties": {
                 "short_id": {"type": "string", "description": "Candidate short_id."},
                 "note": {"type": "string", "description": "Note text."},
+                "score": {"type": "integer", "minimum": 1, "maximum": 4, "description": "Optional verdict: 1 strong no, 2 no, 3 yes, 4 strong yes."},
             },
             "required": ["short_id", "note"],
+        },
+    ),
+
+    # ── Held drafts (local) ────────────────────────────────────────────
+    types.Tool(
+        name="draft_create",
+        description=(
+            "Hold a WAAS message to a candidate as a draft without sending it. Returns a draft id. "
+            "Drafts are stored locally (~/.yc/waas-drafts.json, or WAAS_DRAFTS_FILE), not in WAAS: the WAAS "
+            "API has no draft object and they don't appear in the WAAS inbox. Allowed in read-only mode."
+        ),
+        inputSchema={
+            "type": "object",
+            "properties": {
+                "short_id": {"type": "string", "description": "Candidate short_id."},
+                "message": {"type": "string", "description": "Message text to hold."},
+                "label": {"type": "string", "description": "Optional label, e.g. a package number or purpose."},
+            },
+            "required": ["short_id", "message"],
+        },
+    ),
+    types.Tool(
+        name="draft_list",
+        description="List held WAAS message drafts, optionally for one candidate.",
+        inputSchema={
+            "type": "object",
+            "properties": {
+                "short_id": {"type": "string", "description": "Only drafts for this candidate."},
+            },
+        },
+    ),
+    types.Tool(
+        name="draft_discard",
+        description="Delete a held WAAS message draft without sending it. WRITE operation (refused in read-only mode).",
+        inputSchema={
+            "type": "object",
+            "properties": {"draft_id": {"type": "string", "description": "Draft id from draft_create or draft_list."}},
+            "required": ["draft_id"],
+        },
+    ),
+    types.Tool(
+        name="draft_send",
+        description=(
+            "Send a held draft to the candidate via WAAS, confirm it appears in the candidate's message thread, "
+            "then remove the draft. WRITE operation (refused in read-only mode). Pass message to send edited text."
+        ),
+        inputSchema={
+            "type": "object",
+            "properties": {
+                "draft_id": {"type": "string", "description": "Draft id from draft_create or draft_list."},
+                "message": {"type": "string", "description": "Optional replacement text to send instead of the held text."},
+            },
+            "required": ["draft_id"],
         },
     ),
 
@@ -368,6 +438,25 @@ TOOLS = [
                 "job_id": {"type": "integer", "description": "Job ID (from job_list)"},
             },
             "required": ["job_id"],
+        },
+    ),
+    types.Tool(
+        name="stage_changes",
+        description=(
+            "Candidates who entered their current pipeline stage after `since`, across all your jobs or one job. "
+            "Each entry: job_id, job_title, short_id, name, stage, entered_at, state. Built from the pipeline "
+            "boards' entered_at, so it shows only each candidate's latest move: not the stage they came from, "
+            "not intermediate moves, and not archives (archived candidates leave the board). Re-placing a "
+            "candidate in the same stage also counts. Compare with a stored snapshot if you need the from-stage."
+        ),
+        inputSchema={
+            "type": "object",
+            "properties": {
+                "since": {"type": "string", "description": "ISO 8601 timestamp or YYYY-MM-DD (UTC)."},
+                "job_id": {"type": "integer", "description": "Limit to one job. Default: every non-deleted job."},
+                "include_hidden_jobs": {"type": "boolean", "description": "Also scan unpublished (hidden) jobs. Default true."},
+            },
+            "required": ["since"],
         },
     ),
     types.Tool(
@@ -491,10 +580,14 @@ TOOL_ROUTES = {
     "pipeline_move":            ("POST", "/v1/jobs/{job_id}/pipeline/move"),
 }
 
-WRITE_TOOLS = {
-    "candidate_status_update", "candidate_message_send", "candidate_note_create",
-    "pipeline_move", "candidate_create", "job_create", "job_update",
-}
+WRITE_TOOLS = extras.WRITE_TOOLS
+
+NOT_FOUND_HINT = (
+    "WAAS returns 404 for some candidates that are on your pipeline board: profiles that are no longer "
+    "active (deactivated or hidden by the candidate) or are shadowbanned fail the candidate lookup that "
+    "show, status, messages and notes all share. This needs a backend fix; until then, use the candidate's "
+    "pipeline_show entry and WAAS web UI."
+)
 
 
 def _compact_applicant(item: dict) -> dict:
@@ -546,12 +639,196 @@ def _compact_response(response: dict) -> dict:
 
 @server.list_tools()
 async def handle_list_tools() -> list[types.Tool]:
-    return TOOLS
+    return [t for t in TOOLS if t.name not in BLOCKED_TOOLS]
+
+
+def _text(payload: Any) -> list[types.TextContent]:
+    text = payload if isinstance(payload, str) else json.dumps(payload, indent=2)
+    return [types.TextContent(type="text", text=text)]
+
+
+def _http_error_text(endpoint: str, e: requests.exceptions.HTTPError) -> str:
+    body = ""
+    status = None
+    if e.response is not None:
+        status = e.response.status_code
+        try:
+            body = e.response.text
+        except Exception:
+            pass
+    text = f"WAAS API error on {endpoint}: {e}\n{body}"
+    if status == 404 and "/v1/candidates/" in endpoint:
+        text += "\n\n" + NOT_FOUND_HINT
+    return text
+
+
+def _items(response: Any) -> list:
+    if isinstance(response, list):
+        return response
+    if isinstance(response, dict):
+        return response.get("items", [])
+    return []
+
+
+# ---------------------------------------------------------------------------
+# Custom handlers (tools that do more than one API call or none)
+# ---------------------------------------------------------------------------
+
+
+def _notes_list(args: dict) -> Any:
+    since = extras.require_since(args.get("since"))
+    response = waas.get(f"/v1/candidates/{args['short_id']}/notes")
+    items = _items(response)
+    if since is None:
+        return response
+    return {"items": extras.filter_since(items, since), "since": since.isoformat().replace("+00:00", "Z")}
+
+
+def _note_create(args: dict) -> Any:
+    short_id = args["short_id"]
+    body = {"note": args["note"]}
+    if args.get("score") is not None:
+        body["score"] = args["score"]
+    created = waas.post(f"/v1/candidates/{short_id}/notes", data=body)
+    note_id = created.get("id") if isinstance(created, dict) else None
+    stored = [n for n in _items(waas.get(f"/v1/candidates/{short_id}/notes")) if note_id is not None and n.get("id") == note_id]
+    verified = bool(stored) and (stored[0].get("note") or "") == args["note"]
+    result = {"note_id": note_id, "verified": verified, "note": stored[0] if stored else created}
+    if not verified:
+        result["error"] = "note_not_verified"
+        result["message"] = "The note was posted but reading the notes back did not find it with the same text. Check before retrying, to avoid a duplicate."
+    return result
+
+
+def _status_update(args: dict) -> Any:
+    short_id = args.pop("short_id")
+    endpoint = f"/v1/candidates/{short_id}/status"
+    wants_archive_details = any(args.get(f) for f in ("archive_reason", "archive_comment"))
+    before = waas.get(endpoint) if wants_archive_details else None
+    response = waas.put(endpoint, data=args)
+    dropped = extras.archive_mismatch(args, response if isinstance(response, dict) else {})
+    if dropped:
+        was_archived = isinstance(before, dict) and before.get("state") == "archived"
+        cause = (
+            "The candidate was already archived, and WAAS skips the whole update (reason and comment included) "
+            "when the state doesn't change." if was_archived else
+            "WAAS did not store them."
+        )
+        return {
+            "error": "archive_details_dropped",
+            "message": f"Status update returned, but the archive details were not saved. {cause} "
+                       "Record the reason in a candidate note (candidate_note_create) instead.",
+            "dropped": dropped,
+            "status": response,
+        }
+    return response
+
+
+def _stage_changes(args: dict) -> Any:
+    since = extras.require_since(args.get("since"))
+    if since is None:
+        raise ValueError("since is required")
+    if args.get("job_id"):
+        job_ids = [args["job_id"]]
+    else:
+        include_hidden = args.get("include_hidden_jobs", True)
+        jobs = _items(waas.get("/v1/jobs"))
+        job_ids = [j["id"] for j in jobs if include_hidden or j.get("state") != "hidden"]
+    changes, errors = [], []
+    for job_id in job_ids:
+        try:
+            changes.extend(extras.stage_changes_from_pipeline(waas.get(f"/v1/jobs/{job_id}/pipeline"), since))
+        except requests.exceptions.HTTPError as e:
+            errors.append({"job_id": job_id, "error": str(e)})
+    changes.sort(key=lambda c: c["entered_at"])
+    result = {"since": since.isoformat().replace("+00:00", "Z"), "jobs_scanned": len(job_ids), "changes": changes}
+    if errors:
+        result["errors"] = errors
+    return result
+
+
+def _candidate_batch(args: dict) -> Any:
+    """The batch endpoint omits private (company-created) candidates by design; fill them in one by one."""
+    raw = args.get("short_ids", "")
+    wanted = [s.strip() for s in (raw if isinstance(raw, list) else str(raw).split(",")) if s.strip()][:25]
+    response = waas.get("/v1/candidates", params={"short_ids": ",".join(wanted)})
+    items = _items(response)
+    found = {c.get("short_id") for c in items}
+    unavailable = []
+    for short_id in wanted:
+        if short_id in found:
+            continue
+        try:
+            items.append(waas.get(f"/v1/candidates/{short_id}"))
+        except requests.exceptions.HTTPError as e:
+            if e.response is not None and e.response.status_code == 404:
+                unavailable.append(short_id)
+            else:
+                raise
+    result = {"items": items, "next_cursor": None}
+    if unavailable:
+        result["unavailable"] = unavailable
+        result["unavailable_note"] = NOT_FOUND_HINT
+    return result
+
+
+def _draft_create(args: dict) -> Any:
+    return {"draft": DraftStore().create(args["short_id"], args["message"], args.get("label")), "sent": False}
+
+
+def _draft_list(args: dict) -> Any:
+    return {"items": DraftStore().list(args.get("short_id"))}
+
+
+def _draft_discard(args: dict) -> Any:
+    removed = DraftStore().discard(args["draft_id"])
+    if removed is None:
+        return {"error": "draft_not_found", "draft_id": args["draft_id"]}
+    return {"discarded": removed}
+
+
+def _draft_send(args: dict) -> Any:
+    store = DraftStore()
+    draft = store.get(args["draft_id"])
+    if draft is None:
+        return {"error": "draft_not_found", "draft_id": args["draft_id"]}
+    text = args.get("message") or draft["message"]
+    short_id = draft["short_id"]
+    sent = waas.post(f"/v1/candidates/{short_id}/messages", data={"message": text})
+    message_id = sent.get("id") if isinstance(sent, dict) else None
+    thread = _items(waas.get(f"/v1/candidates/{short_id}/messages"))
+    verified = any(m.get("id") == message_id for m in thread) if message_id is not None else False
+    store.discard(draft["id"])
+    return {"sent": True, "verified_in_thread": verified, "message": sent, "draft_id": draft["id"]}
+
+
+CUSTOM_HANDLERS = {
+    "candidate_notes_list": _notes_list,
+    "candidate_note_create": _note_create,
+    "candidate_status_update": _status_update,
+    "candidate_batch": _candidate_batch,
+    "stage_changes": _stage_changes,
+    "draft_create": _draft_create,
+    "draft_list": _draft_list,
+    "draft_discard": _draft_discard,
+    "draft_send": _draft_send,
+}
+
+LOCAL_TOOLS = {"draft_create", "draft_list", "draft_discard"}
 
 
 @server.call_tool()
 async def handle_call_tool(name: str, arguments: dict[str, Any]) -> list[types.TextContent]:
     NOT_AUTHENTICATED_MSG = "Not authenticated. Run 'waas login' in your terminal to get started."
+
+    if name in BLOCKED_TOOLS:
+        return _text(extras.read_only_refusal(name))
+
+    if name in LOCAL_TOOLS:
+        try:
+            return _text(CUSTOM_HANDLERS[name](dict(arguments or {})))
+        except Exception as e:
+            return _text(f"Error in {name}: {e}")
 
     # Health check
     if name == "health_check":
@@ -571,6 +848,20 @@ async def handle_call_tool(name: str, arguments: dict[str, Any]) -> list[types.T
 
     if not waas.authenticated:
         return [types.TextContent(type="text", text=NOT_AUTHENTICATED_MSG)]
+
+    handler = CUSTOM_HANDLERS.get(name)
+    if handler:
+        try:
+            result = handler(dict(arguments or {}))
+            text = json.dumps(result, indent=2)
+            if name in WRITE_TOOLS and not (isinstance(result, dict) and result.get("error")):
+                text += "\n\n⚠️ This was a WRITE operation — data has been modified."
+            return _text(text)
+        except requests.exceptions.HTTPError as e:
+            url = e.request.url if e.request is not None else name
+            return _text(_http_error_text(url, e))
+        except Exception as e:
+            return _text(f"Error in {name}: {e}")
 
     # candidate_create — custom handler for multipart file upload
     if name == "candidate_create":
@@ -634,11 +925,6 @@ async def handle_call_tool(name: str, arguments: dict[str, Any]) -> list[types.T
         # Extract client-side params before sending to API
         compact = args.pop("compact", False)
 
-        # For batch lookup, short_ids goes as query param
-        if name == "candidate_batch":
-            short_ids = args.pop("short_ids", "")
-            args["short_ids"] = short_ids
-
         if method == "GET":
             response = waas.get(endpoint, params=args if args else None)
         elif method == "POST":
@@ -660,13 +946,7 @@ async def handle_call_tool(name: str, arguments: dict[str, Any]) -> list[types.T
         return [types.TextContent(type="text", text=result)]
 
     except requests.exceptions.HTTPError as e:
-        error_body = ""
-        if e.response is not None:
-            try:
-                error_body = e.response.text
-            except Exception:
-                pass
-        return [types.TextContent(type="text", text=f"WAAS API error on {endpoint}: {e}\n{error_body}")]
+        return _text(_http_error_text(endpoint, e))
     except Exception as e:
         return [types.TextContent(type="text", text=f"Error calling {endpoint}: {e}")]
 

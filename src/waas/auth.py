@@ -29,8 +29,26 @@ OAUTH_SCOPES = [
     "waas:jobs:manage",
 ]
 
+# `waas login --read-only` asks only for these, so the token itself cannot send, move or archive.
+READ_ONLY_SCOPES = [s for s in OAUTH_SCOPES if s.endswith(":read")]
+
+
+def login_scopes(read_only: bool = False, allow_notes: bool = False) -> list:
+    if not read_only:
+        return list(OAUTH_SCOPES)
+    scopes = list(READ_ONLY_SCOPES)
+    if allow_notes:
+        scopes.append("waas:notes:manage")
+    return scopes
+
 
 def _credentials_path() -> Path:
+    """WAAS_PROFILE=name keeps a separate token in waas-credentials-<name>.json (e.g. a read-only one)."""
+    profile = os.getenv("WAAS_PROFILE", "").strip()
+    if profile:
+        if not profile.replace("-", "").replace("_", "").isalnum():
+            raise ValueError("WAAS_PROFILE may contain only letters, digits, '-' and '_'")
+        return Path.home() / CREDENTIALS_DIR / f"waas-credentials-{profile}.json"
     return Path.home() / CREDENTIALS_DIR / CREDENTIALS_FILE
 
 
@@ -159,8 +177,9 @@ def refresh_access_token(token_host: str, client_id: str, refresh_token: str, cl
     return resp.json()
 
 
-def perform_auth_flow(token_host: str, client_id: str) -> dict:
+def perform_auth_flow(token_host: str, client_id: str, scopes: Optional[list] = None) -> dict:
     """Run the full browser-based PKCE OAuth flow. Returns token response dict."""
+    scopes = scopes or OAUTH_SCOPES
     code_verifier = _generate_code_verifier()
     code_challenge = _generate_code_challenge(code_verifier)
 
@@ -170,7 +189,7 @@ def perform_auth_flow(token_host: str, client_id: str) -> dict:
         f"?client_id={client_id}"
         f"&redirect_uri={redirect_uri}"
         f"&response_type=code"
-        f"&scope={'+'.join(OAUTH_SCOPES)}"
+        f"&scope={'+'.join(scopes)}"
         f"&code_challenge={code_challenge}"
         f"&code_challenge_method=S256"
     )
